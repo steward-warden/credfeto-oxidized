@@ -1,37 +1,45 @@
 #!/bin/sh
 
-# Keeps the oxidized host's firewall in step with the repo between manual
-# ./update runs, like sync-zones on the DNS servers: refreshes the egress
+# Keeps the oxidized host's egress firewall in step with the repo between
+# ../update runs, like sync-zones on the DNS servers: refreshes the egress
 # table, pulls the checkout, and re-runs ./configure when anything under
-# firewall/ changed since the commit ./configure last applied (for example
-# the daily egress-ranges commit). It does not run the full ../update:
-# container and compose changes still wait for that.
+# firewall/ changed since the commit ./configure last applied (for example the
+# daily egress-ranges commit). It does not run ../update: container, compose,
+# device list and unit changes wait for oxidized-update.timer, which compares
+# the checkout with the commit it last applied, so a commit pulled here first
+# is still applied there.
 #
-# A run that finds ../update running skips: that run pulls and applies the
-# firewall itself. Holding the update lock keeps the two pulls of this
-# checkout from racing on .git/FETCH_HEAD.
+# A run that finds the update lock held (../update, ../install or
+# ../uninstall running) skips: that run pulls the checkout itself, and the
+# next sync run applies any firewall change. It holds the lock for the rest of
+# its run.
 #
-# Runs as root via oxidized-firewall-sync.timer, which ./configure installs.
+# Runs as root via oxidized-firewall-sync.timer, which ../install installs. As
+# root, git runs as the checkout's owner (lib/git.sh).
 
 set -eu
 
-die() {
-    echo "firewall-sync: $*" >&2
-    exit 1
-}
+BASEDIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 
-[ "$(id -u)" -eq 0 ] || die "must run as root"
+# shellcheck source=../lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=../lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=../lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=../lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+# shellcheck source=../lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=../lib/egress.sh
+. "${BASEDIR}/lib/egress.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-REPO_DIR="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
-# Keep in sync with ../update.
-UPDATE_LOCK_FILE="/run/oxidized-update.lock"
-# Keep in sync with ./configure.
-APPLIED_HEAD_FILE="/var/lib/credfeto-oxidized/firewall-applied-head"
 FIREWALL_PATH="firewall"
 
-# Skip while ../update runs; hold its lock for the rest of this run so an
-# update does not pull at the same time.
+is_root || die "firewall-sync: must run as root"
+
+# Skip while another job holds the update lock; hold it for the rest of this
+# run so an update does not pull at the same time.
 exec 8> "${UPDATE_LOCK_FILE}"
 if ! flock -n 8; then
     echo "firewall-sync: ./update is running; skipping"
@@ -42,28 +50,27 @@ fi
 # address rotates often, so a stale set would block the fetch that keeps this
 # host current. A failed refresh is only a warning; the pull reports the real
 # outcome.
-if [ -x /usr/local/bin/oxidized-egress ]; then
-    /usr/local/bin/oxidized-egress || echo "firewall-sync: warning: egress refresh failed" >&2
+if [ -x "${EGRESS_BIN}" ]; then
+    "${EGRESS_BIN}" || echo "firewall-sync: warning: egress refresh failed" >&2
 fi
 
-git -C "${REPO_DIR}" pull --ff-only || die "git pull failed; will retry on the next run"
+repo_git pull --ff-only || die "firewall-sync: git pull failed; will retry on the next run"
 
-HEAD="$(git -C "${REPO_DIR}" rev-parse HEAD)"
-APPLIED="$(cat "${APPLIED_HEAD_FILE}" 2> /dev/null || true)"
+HEAD="$(repo_git rev-parse HEAD)"
+APPLIED="$(cat "${FIREWALL_APPLIED_HEAD_FILE}" 2> /dev/null || true)"
 
-if [ -n "${APPLIED}" ] && git -C "${REPO_DIR}" cat-file -e "${APPLIED}^{commit}" 2> /dev/null; then
+if [ -n "${APPLIED}" ] && repo_git cat-file -e "${APPLIED}^{commit}" 2> /dev/null; then
     [ "${APPLIED}" != "${HEAD}" ] || exit 0
-    CHANGED="$(git -C "${REPO_DIR}" diff --name-only "${APPLIED}..${HEAD}" -- "${FIREWALL_PATH}")"
+    CHANGED="$(repo_git diff --name-only "${APPLIED}..${HEAD}" -- "${FIREWALL_PATH}")"
     if [ -z "${CHANGED}" ]; then
         # Nothing firewall-related: move the record on so later diffs stay short.
-        printf '%s\n' "${HEAD}" > "${APPLIED_HEAD_FILE}"
+        printf '%s\n' "${HEAD}" > "${FIREWALL_APPLIED_HEAD_FILE}"
         exit 0
     fi
     echo "firewall-sync: firewall config changed since ${APPLIED}:"
-    # shellcheck disable=SC2086 # CHANGED is a word list
-    printf '  %s\n' ${CHANGED}
+    printf '%s\n' "${CHANGED}" | sed 's/^/  /'
 else
     echo "firewall-sync: no applied-commit record; applying the firewall config"
 fi
 
-"${SCRIPT_DIR}/configure" || die "configure failed; will retry on the next run"
+"${BASEDIR}/firewall/configure" || die "firewall-sync: configure failed; will retry on the next run"

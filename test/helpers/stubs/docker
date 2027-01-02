@@ -1,0 +1,19 @@
+#!/bin/sh
+
+# Stands in for docker: the stack is up while ${STUB_STATE}/stack-up exists,
+# and the image's oxidized user is uid and gid 30000. A call whose arguments
+# start with STUB_DOCKER_FAIL (for example "compose up") fails.
+
+printf 'docker %s\n' "$*" >> "${STUB_LOG}"
+STACK="${STUB_STATE}/stack-up"
+if [ -n "${STUB_DOCKER_FAIL:-}" ]; then
+    case "$*" in
+        "${STUB_DOCKER_FAIL}"*) exit 1 ;;
+    esac
+fi
+case "$*" in
+    "compose up"*) : > "${STACK}" ;;
+    "compose down"*) rm -f "${STACK}" ;;
+    "run --rm --entrypoint id "*) echo 30000 ;;
+esac
+exit 0

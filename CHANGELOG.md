@@ -32,6 +32,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - Host egress firewall is one atomic nftables table (`inet oxd_egress`), not firewalld policies
 - Egress ranges workflow uses the shared commit action instead of git-auto-commit-action
 - Replaced Watchtower with oxidized-update.timer, which runs ./update hourly at UPDATE_MINUTE (#22)
+- Host scripts follow the install/update/uninstall/reset contract, shared code in `lib/`, bats tests
 ### Deprecated
 ### Removed
 ### Deployment Changes

@@ -1,0 +1,98 @@
+#!/bin/sh
+
+# Tears down everything ./install and ./update set up on the host: stops and
+# removes the stack, disables and removes the systemd units and timers from
+# systemd/, deletes the egress table (inet oxd_egress) and retires the
+# firewalld egress policies older versions added (lib/firewall.sh), and
+# removes the /usr/local/sbin/oxidized-update and
+# /usr/local/sbin/oxidized-firewall-sync links, oxidized-egress, its ranges and
+# the state files (STATE_DIR, the old-name directory and the firewall state in
+# FIREWALL_STATE_DIR). DATA_DIR (the runtime config, SSH keys and local backup
+# repo) and .env are kept, unless run with --purge. Run it as root. It holds
+# the update lock (lib/lock.sh) throughout.
+
+set -eu
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+
+# shellcheck source=lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=lib/env.sh
+. "${BASEDIR}/lib/env.sh"
+# shellcheck source=lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+# shellcheck source=lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=lib/units.sh
+. "${BASEDIR}/lib/units.sh"
+# shellcheck source=lib/egress.sh
+. "${BASEDIR}/lib/egress.sh"
+# shellcheck source=lib/firewall.sh
+. "${BASEDIR}/lib/firewall.sh"
+
+PURGE=false
+case "${1:-}" in
+    --purge) PURGE=true ;;
+    "") ;;
+    *) die "Usage: uninstall [--purge]" ;;
+esac
+
+is_root || die "must run as root"
+command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+
+hold_update_lock "${SELF}" "$@"
+
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
+
+info "Removing the oxidized set up from ${BASEDIR}"
+
+# --- Timers first, so nothing starts a run while the rest comes out. This
+# run holds the update lock, so no update or firewall sync is running.
+for UNIT in ${OXIDIZED_TIMERS} ${OXIDIZED_UNITS}; do
+    if [ -f "${SYSTEMD_DIR}/${UNIT}" ]; then
+        systemctl disable --now "${UNIT}" >/dev/null 2>&1 || die "Failed to stop ${UNIT}"
+    fi
+done
+
+# --- The stack.
+info "Stopping and removing the containers"
+docker compose down --remove-orphans || die "Could not remove the containers"
+
+# --- The egress table and the firewalld policies older versions added.
+if command -v nft >/dev/null 2>&1 && nft list table inet oxd_egress >/dev/null 2>&1; then
+    nft delete table inet oxd_egress || die "Failed to delete table inet oxd_egress"
+fi
+retire_firewalld_egress
+
+# --- Units, links, programs and state.
+for UNIT in ${OXIDIZED_UNITS}; do
+    rm -f "${SYSTEMD_DIR}/${UNIT}" || die "Failed to remove ${SYSTEMD_DIR}/${UNIT}"
+done
+systemctl daemon-reload || die "Failed to reload systemd"
+# Forget any failed run of the removed units.
+# shellcheck disable=SC2086 # OXIDIZED_UNITS is a word list
+systemctl reset-failed ${OXIDIZED_UNITS} >/dev/null 2>&1 || true
+
+rm -f "${UPDATE_LINK}" "${SYNC_LINK}" "${EGRESS_BIN}" "${LEGACY_EGRESS_REFRESH_BIN}" ||
+    die "Failed to remove the installed programs"
+rm -rf "${EGRESS_SHARE_DIR}" "${STATE_DIR}" "${LEGACY_STATE_DIR}" || die "Failed to remove the state files"
+# The firewall state shares its directory with the default DATA_DIR: remove
+# the firewall's own files only, and the directory only once it is empty.
+for FILE in ${FIREWALL_STATE_FILES}; do
+    rm -f "${FIREWALL_STATE_DIR}/${FILE}" || die "Failed to remove ${FIREWALL_STATE_DIR}/${FILE}"
+done
+rmdir "${FIREWALL_STATE_DIR}" 2>/dev/null || true
+
+if [ "${PURGE}" = "true" ]; then
+    DATA_DIR="$(data_dir)"
+    info "Purging ${DATA_DIR} and .env"
+    rm -rf "${DATA_DIR}" || die "Failed to remove ${DATA_DIR}"
+    rm -f "${ENV_FILE}" || die "Failed to remove .env"
+fi
+
+success "Uninstalled"

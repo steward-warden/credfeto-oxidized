@@ -1,0 +1,139 @@
+#!/bin/sh
+
+# Sets up everything the oxidized host needs, then runs ./update: DATA_DIR
+# (owned by the container's user) with the SSH keys (created on the first run,
+# printing the public keys) and the local backup repo, oxidized-egress, and the
+# systemd units and timers from systemd/ (oxidized-update.timer,
+# oxidized-egress-refresh.timer and oxidized-firewall-sync.timer), with
+# /usr/local/sbin/oxidized-update linked to ./update and
+# /usr/local/sbin/oxidized-firewall-sync to firewall/sync. Idempotent: safe to
+# re-run, and the way to re-apply the host set-up by hand.
+#
+# ./update runs `./install --no-update` itself when a commit it applies
+# changed the units (see INSTALL_PATHS in lib/state.sh); --no-update sets up
+# the host and returns without running ./update. Run it as root. It holds the
+# update lock (lib/lock.sh) throughout.
+
+set -eu
+
+SELF="$(readlink -f "$0")"
+BASEDIR="$(dirname "${SELF}")"
+ENV_FILE="${BASEDIR}/.env"
+
+# shellcheck source=lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=lib/env.sh
+. "${BASEDIR}/lib/env.sh"
+# shellcheck source=lib/lock.sh
+. "${BASEDIR}/lib/lock.sh"
+# shellcheck source=lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=lib/data.sh
+. "${BASEDIR}/lib/data.sh"
+# shellcheck source=lib/units.sh
+. "${BASEDIR}/lib/units.sh"
+# shellcheck source=lib/egress.sh
+. "${BASEDIR}/lib/egress.sh"
+
+RUN_UPDATE=true
+case "${1:-}" in
+    --no-update) RUN_UPDATE=false ;;
+    "") ;;
+    *) die "Usage: install [--no-update]" ;;
+esac
+
+is_root || die "must run as root"
+[ -f "${ENV_FILE}" ] || die "create .env from example.env first"
+command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required"
+
+# Fail before changing anything when the timer's minute is invalid.
+update_minute >/dev/null || exit 1
+
+hold_update_lock "${SELF}" "$@"
+
+cd "${BASEDIR}" || die "Could not change to ${BASEDIR}"
+
+info "Setting up the host for ${BASEDIR}"
+
+# --- The state of versions before the host script contract.
+migrate_state_dir
+
+# --- DATA_DIR (kept by ./uninstall unless --purge): the SSH keys, the local
+# backup repo and, from ./update, the runtime config, all owned by the
+# container's user.
+DATA_DIR="$(data_dir)"
+container_owner
+install -d -m 0750 "${DATA_DIR}" "${DATA_DIR}/keys" "${DATA_DIR}/crashes" "${DATA_DIR}/ssh" ||
+    die "Failed to create ${DATA_DIR}"
+for KEY in devices deploy; do
+    if [ ! -f "${DATA_DIR}/keys/${KEY}_ed25519" ]; then
+        ssh-keygen -q -t ed25519 -N "" -C "oxidized-${KEY}@$(uname -n)" -f "${DATA_DIR}/keys/${KEY}_ed25519" ||
+            die "Failed to create the ${KEY} key"
+        info "Created the ${KEY} key. Public key:"
+        cat "${DATA_DIR}/keys/${KEY}_ed25519.pub"
+    fi
+done
+chmod 0600 "${DATA_DIR}"/keys/*_ed25519 || die "Failed to protect the keys"
+# Oxidized commits to HEAD and the githubrepo hook pushes that branch. Create
+# the local repo with main as HEAD so backups land on main, not a new master
+# branch.
+[ -d "${DATA_DIR}/network-config.git" ] || git init -q --bare -b main "${DATA_DIR}/network-config.git" ||
+    die "Failed to create the local backup repo"
+chown -R "${OX_UID}:${OX_GID}" "${DATA_DIR}" || die "Failed to give ${DATA_DIR} to the container's user"
+
+# --- oxidized-egress, which oxidized-egress-refresh.timer runs. ./update
+# (through firewall/configure) installs it again and loads the table whenever
+# it applies a commit.
+install_egress
+# Replaced by oxidized-egress in older versions.
+rm -f "${LEGACY_EGRESS_REFRESH_BIN}"
+
+# --- Units, timers and the links they run.
+ln -sfn "${BASEDIR}/update" "${UPDATE_LINK}" || die "Failed to link ${UPDATE_LINK}"
+ln -sfn "${BASEDIR}/firewall/sync" "${SYNC_LINK}" || die "Failed to link ${SYNC_LINK}"
+
+MINUTE="$(update_minute)"
+UNIT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/oxidized-units.XXXXXX")" || die "Failed to create a temporary directory"
+trap 'rm -rf "${UNIT_TMP}"' EXIT HUP INT TERM
+CHANGED=""
+for UNIT in ${OXIDIZED_UNITS}; do
+    render_unit "${UNIT}" "${UNIT_TMP}/${UNIT}" "${MINUTE}"
+    CHANGED="${CHANGED}$(install_unit "${UNIT_TMP}/${UNIT}" "${UNIT}")"
+done
+rm -rf "${UNIT_TMP}"
+trap - EXIT HUP INT TERM
+
+# shellcheck disable=SC2086 # OXIDIZED_TIMERS is a word list
+if [ -n "${CHANGED}" ]; then
+    info "Installing the units (oxidized-update.timer hourly at minute ${MINUTE})"
+    systemctl daemon-reload || die "Failed to reload systemd"
+    systemctl enable ${OXIDIZED_TIMERS} >/dev/null 2>&1 || die "Failed to enable the timers"
+    # restart, not just enable --now: an already-active timer would keep its
+    # old schedule instead of picking up the new unit. Restarting a timer
+    # leaves a running service alone.
+    systemctl restart ${OXIDIZED_TIMERS} || die "Failed to start the timers"
+else
+    for UNIT in ${OXIDIZED_TIMERS}; do
+        systemctl is-enabled --quiet "${UNIT}" ||
+            systemctl enable "${UNIT}" >/dev/null 2>&1 || die "Failed to enable ${UNIT}"
+        systemctl is-active --quiet "${UNIT}" ||
+            systemctl start "${UNIT}" || die "Failed to start ${UNIT}"
+    done
+fi
+
+success "Host set up"
+
+[ "${RUN_UPDATE}" = "true" ] || exit 0
+
+# A fresh install ends with a running system: ./update copies the runtime
+# config into DATA_DIR, starts Oxidized and loads the egress table. It runs
+# under the lock this script holds, applies everything even when this commit
+# was applied before, and does not run ./install again for this commit.
+INSTALLED_HEAD="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+exec env OXIDIZED_UPDATE_FULL=1 OXIDIZED_UPDATE_INSTALLED_HEAD="${INSTALLED_HEAD}" "${BASEDIR}/update"

@@ -1,7 +1,9 @@
 #!/bin/sh
 
-# Locks the oxidized host's egress down, like the DNS servers. Called by
-# ../update as root.
+# Locks the oxidized host's egress down, like the DNS servers. Called as root
+# by ../update (which ../install runs) and by firewall/sync. It loads the rules
+# only: ../install sets up the units and timers it uses
+# (oxidized-egress-refresh.timer and oxidized-firewall-sync.timer).
 #
 # The rules are one nftables table, inet oxd_egress, built and loaded by
 # firewall/egress (see there): host_out for what the host itself may connect
@@ -21,30 +23,31 @@
 
 set -eu
 
-die() {
-    printf '\n\033[31m✗\033[0m %s\n' "$*" >&2
-    exit 1
-}
+BASEDIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+ENV_FILE="${BASEDIR}/.env"
 
-info() {
-    printf '\n\033[32m→\033[0m %s\n' "$*"
-}
+# shellcheck source=../lib/log.sh
+. "${BASEDIR}/lib/log.sh"
+# shellcheck source=../lib/root.sh
+. "${BASEDIR}/lib/root.sh"
+# shellcheck source=../lib/env.sh
+. "${BASEDIR}/lib/env.sh"
+# shellcheck source=../lib/git.sh
+. "${BASEDIR}/lib/git.sh"
+# shellcheck source=../lib/state.sh
+. "${BASEDIR}/lib/state.sh"
+# shellcheck source=../lib/egress.sh
+. "${BASEDIR}/lib/egress.sh"
+# shellcheck source=../lib/firewall.sh
+. "${BASEDIR}/lib/firewall.sh"
 
-[ "$(id -u)" -eq 0 ] || die "must run as root"
+is_root || die "must run as root"
 
 # One run at a time: oxidized-firewall-sync.timer can fire while ./update (or
 # a manual run) is still configuring, and concurrent firewall changes would trip
 # over each other.
-exec 9> /run/lock/credfeto-oxidized-firewall.lock
+exec 9> "${OXIDIZED_UPDATE_ROOT:-}/run/lock/credfeto-oxidized-firewall.lock"
 flock 9
-
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-ENV_FILE="${SCRIPT_DIR}/../.env"
-
-env_value() {
-    [ -f "${ENV_FILE}" ] || return 0
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//'
-}
 
 ENFORCE="false"
 if [ "$(env_value OXIDIZED_FIREWALL_ENFORCE)" = "true" ]; then
@@ -54,75 +57,25 @@ fi
 # The network devices Oxidized backs up over SSH: the node names (DNS names,
 # the first field) in ../oxidized/router.db, read on every run (../update re-runs
 # this after a router.db change, as it does for the rest of the config) and
-# handed to firewall/egress in /var/lib/credfeto-oxidized/egress-devices,
-# which resolves the names on every run.
-DEVICES="$(sed -n '/^[[:space:]]*#/d; s/^\([^:]*\):.*/\1/p' "${SCRIPT_DIR}/../oxidized/router.db")"
+# handed to firewall/egress in FIREWALL_STATE_DIR/egress-devices, which resolves
+# the names on every run.
+DEVICES="$(sed -n '/^[[:space:]]*#/d; s/^\([^:]*\):.*/\1/p' "${BASEDIR}/oxidized/router.db")"
 [ -n "${DEVICES}" ] || die "no device hosts in oxidized/router.db"
 
-# --- Retire the firewalld policies and ipsets an earlier version used. Their
-# refresh reloaded firewalld every 10 minutes, and a firewalld killed
-# mid-reload (for example by the OOM killer) leaves its block-everything table
-# behind. One last reload removes them; after this nothing here reloads
-# firewalld.
-if command -v firewall-cmd > /dev/null 2>&1 && firewall-cmd --state > /dev/null 2>&1; then
-    RETIRED=false
-    for POLICY in oxd-egress oxd-egress-docker; do
-        if firewall-cmd --permanent --info-policy="${POLICY}" > /dev/null 2>&1; then
-            firewall-cmd --permanent --delete-policy="${POLICY}" > /dev/null || die "Failed to delete policy ${POLICY}"
-            RETIRED=true
-        fi
-    done
-    for IPSET in $(firewall-cmd --permanent --get-ipsets); do
-        case "${IPSET}" in
-            oxd-egress-*)
-                firewall-cmd --permanent --delete-ipset="${IPSET}" > /dev/null || die "Failed to delete ipset ${IPSET}"
-                RETIRED=true
-                ;;
-        esac
-    done
-    if [ "${RETIRED}" = "true" ]; then
-        info "Removing the old firewalld egress policies..."
-        firewall-cmd --reload > /dev/null
-    fi
-fi
-rm -f /usr/local/bin/oxidized-refresh-egress-ipsets
+# --- Retire the firewalld policies and ipsets an earlier version used.
+retire_firewalld_egress
 
 info "Configuring firewall (enforce ${ENFORCE})..."
 
-# --- The egress table and its refresh timer ---
-install -m 755 "${SCRIPT_DIR}/egress" /usr/local/bin/oxidized-egress
-install -d -m 755 /usr/local/share/credfeto-oxidized
-install -m 644 "${SCRIPT_DIR}/github-egress-ranges" /usr/local/share/credfeto-oxidized/github-egress-ranges
-install -m 644 "${SCRIPT_DIR}/cloudflare-egress-ranges" /usr/local/share/credfeto-oxidized/cloudflare-egress-ranges
-install -m 644 "${SCRIPT_DIR}/oxidized-egress-refresh.service" /etc/systemd/system/oxidized-egress-refresh.service
-install -m 644 "${SCRIPT_DIR}/oxidized-egress-refresh.timer" /etc/systemd/system/oxidized-egress-refresh.timer
-
-# --- Keep the firewall in step with the repo (like sync-zones on the DNS
-# servers): firewall/sync pulls and re-runs this script when the firewall
-# config changes, e.g. the daily egress-ranges commit. A symlink, so the script
-# finds the checkout it lives in.
-ln -sfn "${SCRIPT_DIR}/sync" /usr/local/sbin/oxidized-firewall-sync
-install -m 644 "${SCRIPT_DIR}/oxidized-firewall-sync.service" /etc/systemd/system/oxidized-firewall-sync.service
-install -m 644 "${SCRIPT_DIR}/oxidized-firewall-sync.timer" /etc/systemd/system/oxidized-firewall-sync.timer
-
-# The settings firewall/egress reads, written before the timers restart so
-# that no run picks up stale ones. Keep the paths in sync with firewall/egress.
-install -d -m 755 /var/lib/credfeto-oxidized
-printf '%s\n' "${ENFORCE}" > /var/lib/credfeto-oxidized/egress-enforce
-printf '%s\n' "${DEVICES}" > /var/lib/credfeto-oxidized/egress-devices
-
-systemctl daemon-reload
-for UNIT in oxidized-egress-refresh.timer oxidized-firewall-sync.timer; do
-    systemctl enable "${UNIT}" > /dev/null 2>&1
-    # restart, not just enable --now: an already-active timer keeps its old
-    # schedule otherwise.
-    systemctl restart "${UNIT}"
-done
-# Load the table now rather than at the timer's first run.
-/usr/local/bin/oxidized-egress
+# --- oxidized-egress, its ranges and the settings it reads (the enforcement
+# flag and the device names), then load the table now rather than at the
+# refresh timer's next run.
+install_egress
+printf '%s\n' "${DEVICES}" > "${FIREWALL_STATE_DIR}/egress-devices" || die "Could not write ${FIREWALL_STATE_DIR}/egress-devices"
+"${EGRESS_BIN}" || die "Failed to load the egress table"
 
 # Record the commit whose firewall config is now live; firewall/sync compares
-# against it. Keep the path in sync with firewall/sync.
-git -C "${SCRIPT_DIR}" rev-parse HEAD > /var/lib/credfeto-oxidized/firewall-applied-head
+# against it.
+repo_git rev-parse HEAD > "${FIREWALL_APPLIED_HEAD_FILE}" || die "Failed to record the applied firewall commit"
 
 info "Firewall configured (enforce ${ENFORCE})."

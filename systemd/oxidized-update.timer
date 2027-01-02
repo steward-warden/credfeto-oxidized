@@ -2,7 +2,7 @@
 Description=Hourly update of the oxidized host (./update)
 
 [Timer]
-# @UPDATE_MINUTE@ is replaced by ./update: UPDATE_MINUTE from .env, else the
+# @UPDATE_MINUTE@ is replaced by ./install: UPDATE_MINUTE from .env, else the
 # minute of the host's old WATCHTOWER_SCHEDULE, else 00.
 OnCalendar=*-*-* *:@UPDATE_MINUTE@:00
 Persistent=false

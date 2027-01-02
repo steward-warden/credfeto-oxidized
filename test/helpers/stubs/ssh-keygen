@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Stands in for ssh-keygen: records the call and writes a fake key pair to
+# the -f path.
+
+printf 'ssh-keygen %s\n' "$*" >> "${STUB_LOG}"
+KEY=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-f" ]; then
+        KEY="$2"
+    fi
+    shift
+done
+[ -n "${KEY}" ] || exit 1
+printf 'private\n' > "${KEY}"
+printf 'ssh-ed25519 AAAA test\n' > "${KEY}.pub"
